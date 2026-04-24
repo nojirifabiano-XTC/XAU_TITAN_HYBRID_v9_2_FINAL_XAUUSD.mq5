@@ -1,0 +1,1192 @@
+//+------------------------------------------------------------------+
+//|           XAU_TITAN_HYBRID_v9_2_FINAL_XAUUSD.mq5                 |
+//|  v9.2                                                             |
+//|  LATERAL: 0.02 -> 0.03 -> 0.05 -> hedge -> upgrade               |
+//|  TENDENCIA: 0.02 -> 0.03 -> hedge -> upgrade                     |
+//|  Hedge fecha no preco medio do bloco de hedge +-100 pontos       |
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
+//--- Estados do Mercado
+enum ENUM_MARKET_REGIME
+{
+   MODE_LATERAL = 0,
+   MODE_TREND_UP,
+   MODE_TREND_DOWN
+};
+
+//--- Modo da moeda-alvo
+enum ENUM_TARGET_CURRENCY_MODE
+{
+   TARGET_IN_ACCOUNT_CURRENCY = 0,
+   TARGET_IN_JPY              = 1,
+   TARGET_IN_USD              = 2
+};
+//--- Metas Fixas que discutimos (JPY)
+input double DailyMaxGainTargetJPY      = 20000.0;     // Trava fixa de parada total
+input double BasketTargetProfitJPY      = 2000.0;   // Alvo para fechar a cesta atual
+
+
+//--- Parâmetros de Entrada - Gestão de Lotes
+input ulong  MagicNumber                    = 20260425;
+input double InitialLot                     = 0.02;
+input double Defense1Lot                    = 0.03;
+input double Defense2Lot                    = 0.05;
+input double HedgeUpgradeLot                = 0.02;
+
+//--- Hedge dinâmico
+input double HedgeBasketTargetValue         = 1000.0;
+input int    HedgeTargetPoints              = 3000;
+input int    HedgeCloseTolerancePoints      = 100;
+input int    HedgeUpgradeDistancePoints     = 2000;
+input double MinDynamicHedgeLot             = 0.01;
+input double MaxDynamicHedgeLot             = 1.00;
+
+//--- Cérebro híbrido
+input int    AtrPeriod                      = 14;
+input double AtrThresholdPoints             = 300.0;
+input int    Ema20Period                    = 20;
+input double Ema20InclinePoints             = 20.0;
+input int    TrendMAPeriod                  = 200;
+
+//--- Lógica lateral original
+input int    FastMAPeriod                   = 9;
+input int    SlowMAPeriod                   = 21;
+input int    RsiPeriod                      = 14;
+input double RsiMaxBuyLevel                 = 65.0;
+input double RsiMinSellLevel                = 35.0;
+input int    MinMADistancePoints            = 500;
+input int    EntryCandleMinBodyPoints       = 200;
+
+//--- Filtro geral
+input int    MaxAllowedSpread               = 500;
+
+//--- Distâncias
+input int    Defense1DistancePoints         = 4000;
+input int    Defense2DistanceFromDefense1   = 4000;
+input int    HedgeDistanceFromDefense2      = 4000;
+input int    TrendHedgeDistanceFromDefense1 = 4000;
+
+//--- Modo das metas financeiras
+input ENUM_TARGET_CURRENCY_MODE TargetCurrencyMode = TARGET_IN_JPY;
+
+//--- Alvos e stops financeiros
+input double SingleTradeTargetValue         = 3000.0;
+input double BasketFixedTargetValue         = 4000.0;
+input double BasketEmergencyStopValue       = -30000.0;
+input int    CooldownHoursAfterStop         = 12;
+
+//--- Proteção diária dinâmica
+input bool   UseDailyTrailingProtection     = true;
+input double DailyProtectionTriggerValue    = 13000.0;
+input double DailyInitialLockValue          = 10000.0;
+input double DailyStepGainValue             = 2000.0;
+input double DailyStepLockIncreaseValue     = 1000.0;
+input double DailyLossLimitValue            = -30000.0;
+
+//--- Painel
+input bool   ShowDebugComment               = true;
+
+//--- Variáveis Globais
+bool               armedBuy                 = false;
+bool               armedSell                = false;
+bool               dailyTrailActive         = false;
+bool               dailyLocked              = false;
+double             dailyLockLevel           = 0.0;
+double             nextLockTrigger          = 0.0;
+int                lastDay                  = -1;
+string             lastAction               = "INIT";
+datetime           cooldownExpiration       = 0;
+ENUM_MARKET_REGIME currentRegime            = MODE_LATERAL;
+string             accountCurrency          = "";
+string             targetCurrency           = "";
+
+//--- Controle do hedge
+bool               hedgeUpgradeDone         = false;
+double             hedgeInitialTriggerPrice = 0.0;
+
+//--- Handles no timeframe atual
+int handleFastMA       = INVALID_HANDLE;
+int handleSlowMA       = INVALID_HANDLE;
+int handleTrendMA      = INVALID_HANDLE;
+int handleRSI          = INVALID_HANDLE;
+int handleEMA20        = INVALID_HANDLE;
+
+//--- Handles do M5
+int handleATR_M5       = INVALID_HANDLE;
+int handleEMA20_M5     = INVALID_HANDLE;
+int handleTrendMA_M5   = INVALID_HANDLE;
+
+//+------------------------------------------------------------------+
+//| Estrutura da cesta                                               |
+//+------------------------------------------------------------------+
+struct BasketInfo
+{
+   int total;
+   int buyCount;
+   int sellCount;
+   double buyLots;
+   double sellLots;
+
+   double earliestPrice;
+   datetime earliestTime;
+   ENUM_POSITION_TYPE earliestType;
+
+   double latestPrice;
+   datetime latestTime;
+   ENUM_POSITION_TYPE latestType;
+
+   ulong singleTicket;
+   double singleVolume;
+   double singleProfitAccount;
+
+   bool valid;
+};
+
+//+------------------------------------------------------------------+
+//| Utilidades                                                       |
+//+------------------------------------------------------------------+
+bool IsApprox(double a,double b,double tol=0.0000001)
+{
+   return (MathAbs(a-b) <= tol);
+}
+
+void ResetArms()
+{
+   armedBuy = false;
+   armedSell = false;
+}
+
+void ResetHedgeState()
+{
+   hedgeUpgradeDone = false;
+   hedgeInitialTriggerPrice = 0.0;
+}
+
+string ResolveTargetCurrency()
+{
+   if(TargetCurrencyMode == TARGET_IN_ACCOUNT_CURRENCY)
+      return AccountInfoString(ACCOUNT_CURRENCY);
+
+   if(TargetCurrencyMode == TARGET_IN_USD)
+      return "USD";
+
+   return "JPY";
+}
+
+double GetIndicatorValue(int handle,int shift)
+{
+   double arr[];
+   ArraySetAsSeries(arr,true);
+   if(CopyBuffer(handle,0,shift,1,arr) <= 0)
+      return 0.0;
+   return arr[0];
+}
+
+double GetSymbolBidSafe(const string symbol)
+{
+   if(!SymbolSelect(symbol,true))
+      return 0.0;
+
+   double bid = 0.0;
+   if(!SymbolInfoDouble(symbol,SYMBOL_BID,bid))
+      return 0.0;
+
+   if(bid <= 0.0)
+      return 0.0;
+
+   return bid;
+}
+
+double GetCurrentUsdJpyRate()
+{
+   return GetSymbolBidSafe("USDJPY");
+}
+
+double GetConversionRate(const string fromCurrency,const string toCurrency)
+{
+   if(fromCurrency == toCurrency)
+      return 1.0;
+
+   if(fromCurrency == "USD" && toCurrency == "JPY")
+   {
+      double usdJpy = GetCurrentUsdJpyRate();
+      if(usdJpy > 0.0)
+         return usdJpy;
+   }
+
+   if(fromCurrency == "JPY" && toCurrency == "USD")
+   {
+      double usdJpy = GetCurrentUsdJpyRate();
+      if(usdJpy > 0.0)
+         return 1.0 / usdJpy;
+   }
+
+   string direct = fromCurrency + toCurrency;
+   double rate = GetSymbolBidSafe(direct);
+   if(rate > 0.0)
+      return rate;
+
+   string inverse = toCurrency + fromCurrency;
+   rate = GetSymbolBidSafe(inverse);
+   if(rate > 0.0)
+      return 1.0 / rate;
+
+   return 0.0;
+}
+
+double ConvertCurrencyValue(double amount,const string fromCurrency,const string toCurrency)
+{
+   if(fromCurrency == toCurrency)
+      return amount;
+
+   double rate = GetConversionRate(fromCurrency,toCurrency);
+
+   if(rate <= 0.0)
+   {
+      Print("Falha na conversao de moeda: ", fromCurrency, " -> ", toCurrency,
+            ". Valor mantido sem conversao: ", DoubleToString(amount,2));
+      return amount;
+   }
+
+   return amount * rate;
+}
+
+double ToTargetCurrency(double amountInAccountCurrency)
+{
+   if(accountCurrency == targetCurrency)
+      return amountInAccountCurrency;
+
+   return ConvertCurrencyValue(amountInAccountCurrency, accountCurrency, targetCurrency);
+}
+
+//+------------------------------------------------------------------+
+//| Leitura das posições                                             |
+//+------------------------------------------------------------------+
+BasketInfo GetBasketInfo()
+{
+   BasketInfo info;
+   info.total = 0;
+   info.buyCount = 0;
+   info.sellCount = 0;
+   info.buyLots = 0.0;
+   info.sellLots = 0.0;
+   info.earliestPrice = 0.0;
+   info.earliestTime = 0;
+   info.earliestType = POSITION_TYPE_BUY;
+   info.latestPrice = 0.0;
+   info.latestTime = 0;
+   info.latestType = POSITION_TYPE_BUY;
+   info.singleTicket = 0;
+   info.singleVolume = 0.0;
+   info.singleProfitAccount = 0.0;
+   info.valid = false;
+
+   bool firstFound = false;
+
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double volume = PositionGetDouble(POSITION_VOLUME);
+      double price  = PositionGetDouble(POSITION_PRICE_OPEN);
+      datetime t    = (datetime)PositionGetInteger(POSITION_TIME);
+      double profit = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+
+      info.total++;
+
+      if(posType == POSITION_TYPE_BUY)
+      {
+         info.buyCount++;
+         info.buyLots += volume;
+      }
+      else if(posType == POSITION_TYPE_SELL)
+      {
+         info.sellCount++;
+         info.sellLots += volume;
+      }
+
+      if(!firstFound || t < info.earliestTime)
+      {
+         info.earliestTime = t;
+         info.earliestPrice = price;
+         info.earliestType = posType;
+         firstFound = true;
+      }
+
+      if(t >= info.latestTime)
+      {
+         info.latestTime = t;
+         info.latestPrice = price;
+         info.latestType = posType;
+      }
+
+      if(info.total == 1)
+      {
+         info.singleTicket = ticket;
+         info.singleVolume = volume;
+         info.singleProfitAccount = profit;
+      }
+   }
+
+   info.valid = (info.total > 0);
+   return info;
+}
+
+int CountMyPositions()
+{
+   return GetBasketInfo().total;
+}
+
+double GetBasketProfitAccountCurrency()
+{
+   double total = 0.0;
+
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+      {
+         total += PositionGetDouble(POSITION_PROFIT)
+               +  PositionGetDouble(POSITION_SWAP);
+      }
+   }
+
+   return total;
+}
+
+double GetRealizedTodayAccountCurrency()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(now,dt);
+   dt.hour = 0;
+   dt.min = 0;
+   dt.sec = 0;
+   datetime dayStart = StructToTime(dt);
+
+   HistorySelect(dayStart,now);
+
+   double total = 0.0;
+   for(int i=0; i<HistoryDealsTotal(); i++)
+   {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0)
+         continue;
+
+      if(HistoryDealGetString(deal,DEAL_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)HistoryDealGetInteger(deal,DEAL_MAGIC) != MagicNumber)
+         continue;
+
+      total += HistoryDealGetDouble(deal,DEAL_PROFIT)
+            +  HistoryDealGetDouble(deal,DEAL_SWAP)
+            +  HistoryDealGetDouble(deal,DEAL_COMMISSION);
+   }
+
+   return total;
+}
+
+void CloseAllMyPositions()
+{
+   for(int pass=0; pass<3; pass++)
+   {
+      for(int i=PositionsTotal()-1; i>=0; i--)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+
+         if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+            continue;
+
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+            continue;
+
+         trade.PositionClose(ticket);
+      }
+   }
+
+   ResetArms();
+   ResetHedgeState();
+}
+
+bool CloseSingleTicket(const ulong ticket)
+{
+   if(ticket == 0)
+      return false;
+   return trade.PositionClose(ticket);
+}
+
+//+------------------------------------------------------------------+
+//| Hedge block                                                      |
+//+------------------------------------------------------------------+
+bool HasHedgeOpen(double &hedgeLots,double &hedgeWeightedPrice,int &hedgeCount, ENUM_POSITION_TYPE &hedgeType)
+{
+   hedgeLots = 0.0;
+   hedgeWeightedPrice = 0.0;
+   hedgeCount = 0;
+   hedgeType = POSITION_TYPE_BUY;
+
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      string comment = PositionGetString(POSITION_COMMENT);
+
+      if(comment == "HEDGE_INIT_BUY" || comment == "HEDGE_UP_BUY")
+      {
+         double vol = PositionGetDouble(POSITION_VOLUME);
+         double price = PositionGetDouble(POSITION_PRICE_OPEN);
+         hedgeLots += vol;
+         hedgeWeightedPrice += price * vol;
+         hedgeCount++;
+         hedgeType = POSITION_TYPE_BUY;
+      }
+      else if(comment == "HEDGE_INIT_SELL" || comment == "HEDGE_UP_SELL")
+      {
+         double vol = PositionGetDouble(POSITION_VOLUME);
+         double price = PositionGetDouble(POSITION_PRICE_OPEN);
+         hedgeLots += vol;
+         hedgeWeightedPrice += price * vol;
+         hedgeCount++;
+         hedgeType = POSITION_TYPE_SELL;
+      }
+   }
+
+   if(hedgeLots > 0.0)
+   {
+      hedgeWeightedPrice /= hedgeLots;
+      return true;
+   }
+
+   return false;
+}
+
+void CloseAllHedgePositions()
+{
+   for(int pass=0; pass<3; pass++)
+   {
+      for(int i=PositionsTotal()-1; i>=0; i--)
+      {
+         ulong t = PositionGetTicket(i);
+         if(t == 0 || !PositionSelectByTicket(t))
+            continue;
+
+         if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+            continue;
+
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+            continue;
+
+         string comment = PositionGetString(POSITION_COMMENT);
+         if(comment == "HEDGE_INIT_BUY" || comment == "HEDGE_UP_BUY" ||
+            comment == "HEDGE_INIT_SELL" || comment == "HEDGE_UP_SELL")
+         {
+            trade.PositionClose(t);
+         }
+      }
+   }
+
+   ResetHedgeState();
+}
+
+//+------------------------------------------------------------------+
+//| Hedge lot calc                                                   |
+//+------------------------------------------------------------------+
+double GetTargetValuePerPointPerLot()
+{
+   double tickValue = SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+
+   if(tickValue <= 0.0 || tickSize <= 0.0 || _Point <= 0.0)
+      return 0.0;
+
+   double valuePerPointAccount = tickValue * (_Point / tickSize);
+   return ToTargetCurrency(valuePerPointAccount);
+}
+
+double NormalizeVolumeToStep(double volume)
+{
+   double vmin  = SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double vmax  = SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+   double vstep = SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+
+   if(vstep <= 0.0)
+      vstep = 0.01;
+
+   volume = MathMax(volume, vmin);
+   volume = MathMin(volume, vmax);
+   volume = MathFloor(volume / vstep) * vstep;
+
+   int digits = 2;
+   if(vstep == 0.1) digits = 1;
+   if(vstep == 1.0) digits = 0;
+
+   return NormalizeDouble(volume, digits);
+}
+
+double CalculateDynamicHedgeLot()
+{
+   double baseLossTarget = 0.0;
+
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      string comment = PositionGetString(POSITION_COMMENT);
+      bool isHedge = (comment == "HEDGE_INIT_BUY" || comment == "HEDGE_UP_BUY" ||
+                      comment == "HEDGE_INIT_SELL" || comment == "HEDGE_UP_SELL");
+      if(isHedge)
+         continue;
+
+      double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      double pTarget = ToTargetCurrency(p);
+
+      if(pTarget < 0.0)
+         baseLossTarget += MathAbs(pTarget);
+   }
+
+   double valuePerPointPerLotTarget = GetTargetValuePerPointPerLot();
+   if(valuePerPointPerLotTarget <= 0.0)
+      return 0.09;
+
+   double needed = baseLossTarget + HedgeBasketTargetValue;
+   double lot = needed / (HedgeTargetPoints * valuePerPointPerLotTarget);
+
+   lot = MathMax(lot, MinDynamicHedgeLot);
+   lot = MathMin(lot, MaxDynamicHedgeLot);
+
+   return NormalizeVolumeToStep(lot);
+}
+
+//+------------------------------------------------------------------+
+//| Regime                                                           |
+//+------------------------------------------------------------------+
+ENUM_MARKET_REGIME CheckMarketRegime()
+{
+   double atrArray[];
+   double ema20Array[];
+   ArraySetAsSeries(atrArray,true);
+   ArraySetAsSeries(ema20Array,true);
+
+   if(CopyBuffer(handleATR_M5,0,1,1,atrArray) <= 0)
+      return MODE_LATERAL;
+
+   if(CopyBuffer(handleEMA20_M5,0,1,2,ema20Array) <= 0)
+      return MODE_LATERAL;
+
+   double ema200Value = GetIndicatorValue(handleTrendMA_M5,1);
+   if(ema200Value == 0.0)
+      return MODE_LATERAL;
+
+   double atrValueInPoints = atrArray[0] / _Point;
+   double ema20Current = ema20Array[0];
+   double ema20Prev = ema20Array[1];
+   double closePriceM5 = iClose(_Symbol,PERIOD_M5,1);
+
+   if(atrValueInPoints > AtrThresholdPoints && closePriceM5 > ema200Value)
+   {
+      if((ema20Current - ema20Prev) / _Point > Ema20InclinePoints)
+         return MODE_TREND_UP;
+   }
+
+   if(atrValueInPoints > AtrThresholdPoints && closePriceM5 < ema200Value)
+   {
+      if((ema20Prev - ema20Current) / _Point > Ema20InclinePoints)
+         return MODE_TREND_DOWN;
+   }
+
+   return MODE_LATERAL;
+}
+
+//+------------------------------------------------------------------+
+//| Hedge manager                                                    |
+//+------------------------------------------------------------------+
+void ManageHedge()
+{
+   BasketInfo info = GetBasketInfo();
+   if(!info.valid)
+   {
+      ResetHedgeState();
+      return;
+   }
+
+   // 1. Declaração das variáveis de busca (Evita o erro 'undeclared identifier')
+   bool hasDef2Buy = false, hasDef2Sell = false, hasDef1Buy = false, hasDef1Sell = false;
+   double def2BuyPrice = 0, def2SellPrice = 0, def1BuyPrice = 0, def1SellPrice = 0;
+   
+   double hedgeLots, hedgeAvgPrice;
+   int hedgeCount;
+   ENUM_POSITION_TYPE hedgeType;
+   bool hasHedge = HasHedgeOpen(hedgeLots, hedgeAvgPrice, hedgeCount, hedgeType);
+
+   double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double profitJPY = ToTargetCurrency(GetBasketProfitAccountCurrency());
+
+   // 2. LÓGICA DO ESCUDO (SAÍDA POR LUCRO)
+   if(hasHedge)
+   {
+      // O Escudo só fecha se a cesta toda atingir o alvo (ex: 1000 ienes)
+      if(profitJPY >= BasketTargetProfitJPY) 
+      {
+         CloseAllMyPositions();
+         lastAction = "ESCUDO_PROFIT_TOTAL";
+         return;
+      }
+      return; // Mantém o escudo travado protegendo a conta
+   }
+
+   // 3. MAPEAMENTO DAS DEFESAS (Identifica os preços das ordens abertas)
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t)) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol || (ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+
+      string c = PositionGetString(POSITION_COMMENT);
+      ENUM_POSITION_TYPE pt = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      if(c == "DEF2_BUY")  { hasDef2Buy = true;  def2BuyPrice = PositionGetDouble(POSITION_PRICE_OPEN); }
+      if(c == "DEF2_SELL") { hasDef2Sell = true; def2SellPrice = PositionGetDouble(POSITION_PRICE_OPEN); }
+      if(c == "DEF1_BUY")  { hasDef1Buy = true;  def1BuyPrice = PositionGetDouble(POSITION_PRICE_OPEN); }
+      if(c == "DEF1_SELL") { hasDef1Sell = true; def1SellPrice = PositionGetDouble(POSITION_PRICE_OPEN); }
+   }
+
+   // 4. GATILHOS DE ENTRADA DO ESCUDO (Lote Espelho)
+   double loteEscudo = NormalizeVolumeToStep(MathAbs(info.buyLots - info.sellLots));
+
+   // Regime LATERAL: Hedge após DEFESA 2
+   if(currentRegime == MODE_LATERAL)
+   {
+      if(hasDef2Buy && bid <= def2BuyPrice - (HedgeDistanceFromDefense2 * _Point))
+         trade.Sell(loteEscudo, _Symbol, 0, 0, 0, "HEDGE_SHIELD");
+      else if(hasDef2Sell && ask >= def2SellPrice + (HedgeDistanceFromDefense2 * _Point))
+         trade.Buy(loteEscudo, _Symbol, 0, 0, 0, "HEDGE_SHIELD");
+   }
+   // Regime TENDÊNCIA: Hedge após DEFESA 1
+   else if(currentRegime == MODE_TREND_UP || currentRegime == MODE_TREND_DOWN)
+   {
+      if(hasDef1Buy && bid <= def1BuyPrice - (TrendHedgeDistanceFromDefense1 * _Point))
+         trade.Sell(loteEscudo, _Symbol, 0, 0, 0, "HEDGE_SHIELD");
+      else if(hasDef1Sell && ask >= def1SellPrice + (TrendHedgeDistanceFromDefense1 * _Point))
+         trade.Buy(loteEscudo, _Symbol, 0, 0, 0, "HEDGE_SHIELD");
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Defense manager                                                  |
+//+------------------------------------------------------------------+
+void ManageDefenses()
+{
+   BasketInfo info = GetBasketInfo();
+   if(!info.valid)
+      return;
+
+   // se já existe hedge, não abre novas defesas
+   double hedgeLots, hedgeAvgPrice;
+   int hedgeCount;
+   ENUM_POSITION_TYPE hedgeType;
+   if(HasHedgeOpen(hedgeLots, hedgeAvgPrice, hedgeCount, hedgeType))
+      return;
+
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   double bid = SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+
+   bool hasInitialBuy = false, hasInitialSell = false;
+   bool hasDef1Buy = false, hasDef1Sell = false;
+   bool hasDef2Buy = false, hasDef2Sell = false;
+
+   double initialBuyPrice = 0.0, initialSellPrice = 0.0;
+   double def1BuyPrice = 0.0, def1SellPrice = 0.0;
+
+   for(int i=0; i<PositionsTotal(); i++)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      string c = PositionGetString(POSITION_COMMENT);
+      ENUM_POSITION_TYPE pt = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      if(c == "INIT_BUY_LATERAL" || c == "INIT_BUY_TREND")
+      {
+         hasInitialBuy = true;
+         initialBuyPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      }
+      else if(c == "INIT_SELL_LATERAL" || c == "INIT_SELL_TREND")
+      {
+         hasInitialSell = true;
+         initialSellPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      }
+      else if(c == "DEF1_BUY")
+      {
+         hasDef1Buy = true;
+         def1BuyPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      }
+      else if(c == "DEF1_SELL")
+      {
+         hasDef1Sell = true;
+         def1SellPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      }
+      else if(c == "DEF2_BUY")
+      {
+         hasDef2Buy = true;
+      }
+      else if(c == "DEF2_SELL")
+      {
+         hasDef2Sell = true;
+      }
+   }
+
+   // BUY chain
+   if(hasInitialBuy && !hasDef1Buy)
+   {
+      if(bid <= initialBuyPrice - (Defense1DistancePoints * _Point))
+      {
+         if(trade.Buy(Defense1Lot,_Symbol,0.0,0.0,0.0,"DEF1_BUY"))
+            lastAction = "DEF1_BUY";
+      }
+      return;
+   }
+
+   // LATERAL usa DEF2
+   if(currentRegime == MODE_LATERAL && hasDef1Buy && !hasDef2Buy)
+   {
+      if(bid <= def1BuyPrice - (Defense2DistanceFromDefense1 * _Point))
+      {
+         if(trade.Buy(Defense2Lot,_Symbol,0.0,0.0,0.0,"DEF2_BUY"))
+            lastAction = "DEF2_BUY";
+      }
+      return;
+   }
+
+   // SELL chain
+   if(hasInitialSell && !hasDef1Sell)
+   {
+      if(ask >= initialSellPrice + (Defense1DistancePoints * _Point))
+      {
+         if(trade.Sell(Defense1Lot,_Symbol,0.0,0.0,0.0,"DEF1_SELL"))
+            lastAction = "DEF1_SELL";
+      }
+      return;
+   }
+
+   // LATERAL usa DEF2
+   if(currentRegime == MODE_LATERAL && hasDef1Sell && !hasDef2Sell)
+   {
+      if(ask >= def1SellPrice + (Defense2DistanceFromDefense1 * _Point))
+      {
+         if(trade.Sell(Defense2Lot,_Symbol,0.0,0.0,0.0,"DEF2_SELL"))
+            lastAction = "DEF2_SELL";
+      }
+      return;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Basket manager                                                   |
+//+------------------------------------------------------------------+
+void ManageBasket()
+{
+   BasketInfo info = GetBasketInfo();
+   if(!info.valid)
+      return;
+
+   double basketProfitAccount = GetBasketProfitAccountCurrency();
+   double basketProfitTarget  = ToTargetCurrency(basketProfitAccount);
+
+   double hedgeLots, hedgeAvgPrice;
+   int hedgeCount;
+   ENUM_POSITION_TYPE hedgeType;
+   bool hasHedge = HasHedgeOpen(hedgeLots, hedgeAvgPrice, hedgeCount, hedgeType);
+
+   if(info.total == 1 &&
+      !hasHedge &&
+      IsApprox(info.singleVolume,InitialLot,0.00001))
+   {
+      double singleProfitTarget = ToTargetCurrency(info.singleProfitAccount);
+
+      if(singleProfitTarget >= SingleTradeTargetValue)
+      {
+         if(CloseSingleTicket(info.singleTicket))
+            lastAction = "SINGLE_TARGET_HIT";
+         return;
+      }
+   }
+
+   if(hasHedge)
+   {
+      if(basketProfitTarget >= HedgeBasketTargetValue)
+      {
+         CloseAllMyPositions();
+         lastAction = "HEDGE_BASKET_TARGET";
+         return;
+      }
+
+      // com hedge ativo, stop da cesta desligado
+      return;
+   }
+
+   if(info.total >= 2 && basketProfitTarget >= BasketFixedTargetValue)
+   {
+      CloseAllMyPositions();
+      lastAction = "BASKET_PROFIT_FIXO";
+      return;
+   }
+
+   if(basketProfitTarget <= BasketEmergencyStopValue)
+   {
+      CloseAllMyPositions();
+      cooldownExpiration = TimeCurrent() + (CooldownHoursAfterStop * 3600);
+      lastAction = "BASKET_STOP_COOLDOWN";
+      return;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Daily protection                                                 |
+//+------------------------------------------------------------------+
+void ManageDailyProtection()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(),dt);
+
+   if(lastDay != dt.day)
+   {
+      lastDay = dt.day;
+      dailyTrailActive = false;
+      dailyLocked = false;
+      dailyLockLevel = 0.0;
+      nextLockTrigger = 0.0;
+   }
+
+   if(dailyLocked)
+      return;
+
+   double dayProfitAccount = GetRealizedTodayAccountCurrency() + GetBasketProfitAccountCurrency();
+   double dayProfitTarget  = ToTargetCurrency(dayProfitAccount);
+
+   if(dayProfitTarget <= DailyLossLimitValue)
+   {
+      CloseAllMyPositions();
+      dailyLocked = true;
+      lastAction = "DAY_LOSS_LIMIT";
+      return;
+   }
+
+   if(!UseDailyTrailingProtection)
+      return;
+
+   if(!dailyTrailActive && dayProfitTarget >= DailyProtectionTriggerValue)
+   {
+      dailyTrailActive = true;
+      dailyLockLevel = DailyInitialLockValue;
+      nextLockTrigger = DailyProtectionTriggerValue + DailyStepGainValue;
+      lastAction = "DAY_PROTECTION_ON";
+   }
+
+   if(!dailyTrailActive)
+      return;
+
+   while(dayProfitTarget >= nextLockTrigger && DailyStepGainValue > 0.0)
+   {
+      dailyLockLevel += DailyStepLockIncreaseValue;
+      nextLockTrigger += DailyStepGainValue;
+      lastAction = "DAY_LOCK_STEP_UP";
+   }
+
+   if(dayProfitTarget <= dailyLockLevel)
+   {
+      CloseAllMyPositions();
+      dailyLocked = true;
+      lastAction = "DAY_LOCK_HIT";
+      return;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Entry logic                                                      |
+//+------------------------------------------------------------------+
+void CheckEntry()
+{
+   if(TimeCurrent() < cooldownExpiration)
+      return;
+
+   if(dailyLocked || CountMyPositions() > 0)
+      return;
+
+   if(SymbolInfoInteger(_Symbol,SYMBOL_SPREAD) > MaxAllowedSpread)
+      return;
+
+   double close1 = iClose(_Symbol,PERIOD_CURRENT,1);
+   double open1  = iOpen(_Symbol,PERIOD_CURRENT,1);
+   double low1   = iLow(_Symbol,PERIOD_CURRENT,1);
+   double high1  = iHigh(_Symbol,PERIOD_CURRENT,1);
+
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   if(currentRegime == MODE_LATERAL)
+   {
+      double maFast1  = GetIndicatorValue(handleFastMA,1);
+      double maSlow1  = GetIndicatorValue(handleSlowMA,1);
+      double maFast2  = GetIndicatorValue(handleFastMA,2);
+      double maSlow2  = GetIndicatorValue(handleSlowMA,2);
+      double maTrend  = GetIndicatorValue(handleTrendMA,1);
+      double rsiValue = GetIndicatorValue(handleRSI,1);
+
+      if(maFast1 == 0.0 || maSlow1 == 0.0 || maTrend == 0.0 || rsiValue == 0.0)
+         return;
+
+      if(maFast2 <= maSlow2 && maFast1 > maSlow1 && close1 > maTrend)
+      {
+         armedBuy = true;
+         armedSell = false;
+         lastAction = "ARM_BUY";
+      }
+
+      if(maFast2 >= maSlow2 && maFast1 < maSlow1 && close1 < maTrend)
+      {
+         armedSell = true;
+         armedBuy = false;
+         lastAction = "ARM_SELL";
+      }
+
+      if(armedBuy && maFast1 <= maSlow1)
+         armedBuy = false;
+
+      if(armedSell && maFast1 >= maSlow1)
+         armedSell = false;
+
+      if(!armedBuy && !armedSell)
+         return;
+
+      double distance = MathAbs(maFast1 - maSlow1) / _Point;
+      if(distance < MinMADistancePoints)
+         return;
+
+      if(MathAbs(close1 - open1) / _Point < EntryCandleMinBodyPoints)
+         return;
+
+      if(armedBuy && close1 > open1)
+      {
+         if(rsiValue < RsiMaxBuyLevel)
+         {
+            if(trade.Buy(InitialLot,_Symbol,0.0,0.0,0.0,"INIT_BUY_LATERAL"))
+            {
+               ResetArms();
+               lastAction = "BUY_LATERAL";
+            }
+         }
+         else
+         {
+            ResetArms();
+         }
+      }
+      else if(armedSell && close1 < open1)
+      {
+         if(rsiValue > RsiMinSellLevel)
+         {
+            if(trade.Sell(InitialLot,_Symbol,0.0,0.0,0.0,"INIT_SELL_LATERAL"))
+            {
+               ResetArms();
+               lastAction = "SELL_LATERAL";
+            }
+         }
+         else
+         {
+            ResetArms();
+         }
+      }
+   }
+   else if(currentRegime == MODE_TREND_UP)
+   {
+      ResetArms();
+      double ema20 = GetIndicatorValue(handleEMA20,1);
+
+      if(low1 <= ema20 && close1 > ema20 && close1 > open1)
+      {
+         if(trade.Buy(InitialLot,_Symbol,0.0,0.0,0.0,"INIT_BUY_TREND"))
+            lastAction = "BUY_TREND";
+      }
+   }
+   else if(currentRegime == MODE_TREND_DOWN)
+   {
+      ResetArms();
+      double ema20 = GetIndicatorValue(handleEMA20,1);
+
+      if(high1 >= ema20 && close1 < ema20 && close1 < open1)
+      {
+         if(trade.Sell(InitialLot,_Symbol,0.0,0.0,0.0,"INIT_SELL_TREND"))
+            lastAction = "SELL_TREND";
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| OnInit                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   accountCurrency = AccountInfoString(ACCOUNT_CURRENCY);
+   targetCurrency  = ResolveTargetCurrency();
+
+   lastDay = -1;
+   cooldownExpiration = 0;
+   ResetHedgeState();
+
+   handleFastMA  = iMA(_Symbol,PERIOD_CURRENT,FastMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+   handleSlowMA  = iMA(_Symbol,PERIOD_CURRENT,SlowMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+   handleTrendMA = iMA(_Symbol,PERIOD_CURRENT,TrendMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+   handleRSI     = iRSI(_Symbol,PERIOD_CURRENT,RsiPeriod,PRICE_CLOSE);
+   handleEMA20   = iMA(_Symbol,PERIOD_CURRENT,Ema20Period,0,MODE_EMA,PRICE_CLOSE);
+
+   handleATR_M5     = iATR(_Symbol,PERIOD_M5,AtrPeriod);
+   handleEMA20_M5   = iMA(_Symbol,PERIOD_M5,Ema20Period,0,MODE_EMA,PRICE_CLOSE);
+   handleTrendMA_M5 = iMA(_Symbol,PERIOD_M5,TrendMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+
+   if(handleFastMA == INVALID_HANDLE ||
+      handleSlowMA == INVALID_HANDLE ||
+      handleTrendMA == INVALID_HANDLE ||
+      handleRSI == INVALID_HANDLE ||
+      handleEMA20 == INVALID_HANDLE ||
+      handleATR_M5 == INVALID_HANDLE ||
+      handleEMA20_M5 == INVALID_HANDLE ||
+      handleTrendMA_M5 == INVALID_HANDLE)
+   {
+      Print("Erro ao criar handles dos indicadores.");
+      return(INIT_FAILED);
+   }
+
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| OnDeinit                                                         |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(handleFastMA      != INVALID_HANDLE) IndicatorRelease(handleFastMA);
+   if(handleSlowMA      != INVALID_HANDLE) IndicatorRelease(handleSlowMA);
+   if(handleTrendMA     != INVALID_HANDLE) IndicatorRelease(handleTrendMA);
+   if(handleRSI         != INVALID_HANDLE) IndicatorRelease(handleRSI);
+   if(handleEMA20       != INVALID_HANDLE) IndicatorRelease(handleEMA20);
+   if(handleATR_M5      != INVALID_HANDLE) IndicatorRelease(handleATR_M5);
+   if(handleEMA20_M5    != INVALID_HANDLE) IndicatorRelease(handleEMA20_M5);
+   if(handleTrendMA_M5  != INVALID_HANDLE) IndicatorRelease(handleTrendMA_M5);
+}
+
+//+------------------------------------------------------------------+
+//| OnTick                                                           |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // 1. Verificar se a Meta Diária de 10.000 JPY já foi batida
+   double lucroFechadoHoje = ToTargetCurrency(GetRealizedTodayAccountCurrency());
+   
+   // Pegamos info da cesta para saber se há ordens abertas
+   BasketInfo info = GetBasketInfo();
+
+   // Se o lucro fechado atingiu 10k e não tem mais ordens abertas, o robô para.
+   if(lucroFechadoHoje >= DailyMaxGainTargetJPY && info.total == 0)
+   {
+      Comment("META DIÁRIA DE " + DoubleToString(DailyMaxGainTargetJPY, 0) + " JPY ATINGIDA!\nRobô em standby.");
+      return; 
+   }
+
+   // 2. Execução das lógicas de mercado
+   currentRegime = CheckMarketRegime();
+
+   ManageDailyProtection(); // Gerencia o Trailing (13k/10k)
+   ManageBasket();
+   ManageHedge();
+   ManageDefenses();
+   
+   // Só tenta novas entradas se ainda não bateu a meta de 10k
+   if(lucroFechadoHoje < DailyMaxGainTargetJPY)
+   {
+      CheckEntry();
+   }
+
+   // 3. Bloco do Painel (Mantenha o seu original abaixo)
+   if(ShowDebugComment)
+   {
+      string cooldownStatus = (TimeCurrent() < cooldownExpiration) ? "SIM" : "NAO";
+      string regimeTexto = "LATERAL";
+      if(currentRegime == MODE_TREND_UP) regimeTexto = "TENDENCIA DE ALTA";
+      if(currentRegime == MODE_TREND_DOWN) regimeTexto = "TENDENCIA DE BAIXA";
+
+      double hedgeLots, hedgeAvgPrice;
+      int hedgeCount;
+      ENUM_POSITION_TYPE hedgeType;
+      bool hasHedge = HasHedgeOpen(hedgeLots, hedgeAvgPrice, hedgeCount, hedgeType);
+
+      double basketProfitAccount = GetBasketProfitAccountCurrency();
+      double basketProfitTarget  = ToTargetCurrency(basketProfitAccount);
+      double dayProfitTarget     = ToTargetCurrency(GetRealizedTodayAccountCurrency() + basketProfitAccount);
+      double usdJpyRate          = GetCurrentUsdJpyRate();
+
+      string hedgeTypeText = "-";
+      if(hasHedge) hedgeTypeText = (hedgeType == POSITION_TYPE_BUY ? "BUY" : "SELL");
+
+      string painel = "";
+      painel += "XAU TITAN HYBRID v9.2 FINAL XAUUSD\n";
+      painel += "-----------------------------------\n";
+      painel += "Ativo: " + _Symbol + "\n";
+      painel += "Regime: " + regimeTexto + "\n";
+      painel += "Posicoes: " + IntegerToString(info.total) + "\n";
+      painel += "Buys: " + IntegerToString(info.buyCount) + " | Sells: " + IntegerToString(info.sellCount) + "\n";
+      painel += "Hedge ativo: " + string(hasHedge ? "SIM" : "NAO") + "\n";
+      painel += "Tipo hedge: " + hedgeTypeText + "\n";
+      painel += "Lote hedge: " + DoubleToString(hedgeLots,2) + "\n";
+      painel += "Lucro dia metas: " + DoubleToString(dayProfitTarget,2) + " " + targetCurrency + "\n"; // Valor que você viu no print
+      painel += "Daily Lock: " + DoubleToString(dailyLockLevel,2) + " " + targetCurrency + "\n";
+      painel += "Ultima acao: " + lastAction;
+
+      Comment(painel);
+   }
+}
